@@ -18,6 +18,9 @@ class Config:
     chown_user: str | None = None
     chown_group: str | None = None
     webhook_header: str | None = None
+    tvdb_api_key: str | None = None
+    tvdb_pin: str | None = None
+    tvdb_language: str = "eng"
 
 
 
@@ -36,4 +39,7 @@ def load_config() -> Config:
         chown_user=os.environ.get("JACK_CHOWN_USER"),
         chown_group=os.environ.get("JACK_CHOWN_GROUP"),
         webhook_header=os.environ.get("JACK_WEBHOOK_HEADER"),
+        tvdb_api_key=os.environ.get("JACK_TVDB_API_KEY") or None,
+        tvdb_pin=os.environ.get("JACK_TVDB_PIN") or None,
+        tvdb_language=os.environ.get("JACK_TVDB_LANGUAGE") or "eng",
     )

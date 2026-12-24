@@ -136,6 +136,39 @@ class StateStore:
                 (metadata_json, now, device),
             )
 
+    def replace_drive_metadata(self, device: str, expected: str, metadata_json: str) -> bool:
+        """Set drive metadata only if it is still `expected`.
+
+        TVDB lookups take a while; this keeps them from overwriting a disc
+        change or an edit that happened in the meantime.
+        """
+        now = utcnow()
+        with self.connect() as conn:
+            changed = conn.execute(
+                "UPDATE drives SET metadata_json=?, updated_at=? WHERE device=? AND metadata_json=?",
+                (metadata_json, now, device, expected),
+            ).rowcount
+            if changed:
+                conn.execute(
+                    "UPDATE jobs SET metadata_json=?, updated_at=? WHERE device=? AND status='queued'",
+                    (metadata_json, now, device),
+                )
+            return bool(changed)
+
+    def set_job_metadata(self, job_id: int, metadata_json: str) -> None:
+        with self.connect() as conn:
+            conn.execute("UPDATE jobs SET metadata_json=? WHERE id=?",
+                         (metadata_json, job_id))
+
+    def list_video_rips(self, limit: int = 200) -> list[sqlite3.Row]:
+        """Video rips that are waiting, running or done, newest first."""
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT * FROM jobs WHERE disc_type='video' AND source != 'video-track-scan' "
+                "AND status != 'error' ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+
     def enqueue_job(self, device: str, disc_type: str, metadata_json: str = "{}", source: str = "udev", force: bool = False) -> int:
         now = utcnow()
         with self.connect() as conn:
@@ -268,9 +301,9 @@ class StateStore:
         return self.enqueue_job(job["device"], job["disc_type"], metadata_json=metadata_json, source=source, force=True)
 
 
-def parse_metadata(text: str) -> dict[str, str]:
+def parse_metadata(text: str) -> dict[str, object]:
     text = (text or "").strip() or "{}"
     data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("metadata must be a JSON object")
-    return {str(key): str(value) for key, value in data.items() if value not in (None, "")}
+    return {key: value for key, value in data.items() if value not in (None, "")}

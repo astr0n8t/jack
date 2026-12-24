@@ -15,7 +15,10 @@ from typing import Mapping
 from urllib import request
 
 from .config import Config
+from .identify import identify_disc
+from .library import library_path, move_into_place, safe_name
 from .store import StateStore
+from .tvdb import TvdbClient
 
 VIDEO_TRACK_SCAN_SOURCE = "video-track-scan"
 LOGGER = logging.getLogger(__name__)
@@ -119,6 +122,11 @@ def identify_video_metadata(device: str, env: Mapping[str, str]) -> dict[str, st
                 metadata["year"] = year
             else:
                 metadata["disctype"] = "bluray"
+            # The label often names the season and disc when the title does not.
+            label = _dvd_label(device, env)
+            if label:
+                metadata.setdefault("title", _clean_video_title(label))
+                metadata["disc_label"] = label
         elif (mounted / "VIDEO_TS").is_dir():
             metadata["disctype"] = "dvd"
             label = _dvd_label(device, env)
@@ -135,7 +143,7 @@ def identify_video_metadata(device: str, env: Mapping[str, str]) -> dict[str, st
 def build_output_dir(base: Path, disc_type: str, title: str) -> Path:
     if disc_type == "audio":
         return base / disc_type
-    return base / disc_type / title
+    return base / disc_type / (safe_name(title) or "UNKNOWN")
 
 
 def build_command(job: Mapping[str, object], output_dir: Path, chapter: str = "") -> list[str]:
@@ -220,6 +228,27 @@ class JobRunner:
         self.processes: dict[str, tuple[int, subprocess.Popen[str]]] = {}
         self.starting: set[str] = set()
         self.cancelled: set[int] = set()
+        self.filing_lock = threading.Lock()
+        api_key = getattr(config, "tvdb_api_key", None)
+        self.tvdb = TvdbClient(
+            api_key, config.tvdb_pin, config.tvdb_language) if api_key else None
+
+    def identify_drive(self, device: str, override: Mapping[str, object] | None = None) -> dict[str, object]:
+        """Match the disc in `device` against TVDB and save the result."""
+        if self.tvdb is None:
+            raise ValueError("Set JACK_TVDB_API_KEY to look up metadata")
+        drive = self.store.get_drive(device)
+        if drive is None:
+            raise ValueError(f"Unknown drive {device}")
+        original = str(drive["metadata_json"])
+        metadata = _parse_metadata_json(original)
+        jobs = [_parse_metadata_json(job["metadata_json"])
+                for job in self.store.list_video_rips()]
+        metadata.update(identify_disc(self.tvdb, metadata, jobs, override))
+        if not self.store.replace_drive_metadata(
+                device, original, json.dumps(metadata, indent=2, sort_keys=True)):
+            raise RuntimeError(f"Metadata for {device} changed during the lookup; try again")
+        return metadata
 
     def is_busy(self, device: str) -> bool:
         with self.lock:
@@ -289,6 +318,7 @@ class JobRunner:
             return
         device = str(job["device"])
         output_dir: Path | None = None
+        chown_paths: list[Path] = []
         try:
             # The job may have been superseded by a restart between being
             # listed by the dispatcher and this thread starting.
@@ -309,6 +339,20 @@ class JobRunner:
             if not isinstance(metadata, dict):
                 metadata = {}
             title = str(metadata.get("title") or f"UNKNOWN {job_id}")
+            if (
+                str(job["disc_type"]) == "video"
+                and metadata.get("track_matches")
+                and isinstance(metadata.get("selected_tracks"), list)
+            ):
+                output_dir = self.config.output_dir / \
+                    "incomplete" / f"job-{job_id}"
+                filed = self._rip_matched_tracks(
+                    job_id, job, metadata, output_dir)
+                chown_paths = filed
+                finished = self.store.finish_job(
+                    job_id, "done", output_path=", ".join(map(str, filed)))
+                self.send_webhook("completed", finished)
+                return
             output_dir = build_output_dir(
                 self.config.output_dir, str(job["disc_type"]), title)
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -341,8 +385,15 @@ class JobRunner:
                 if output_dir is not None and self.config.chown_user and self.config.chown_group:
                     subprocess.run(
                         ["chown", "-R", self.config.chown_user + ":" +
-                            self.config.chown_group, str(output_dir)],
+                            self.config.chown_group,
+                         *map(str, chown_paths or [output_dir])],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+                    if chown_paths:
+                        # Moving a folder out also needs a writable parent.
+                        subprocess.run(
+                            ["chown", self.config.chown_user + ":" + self.config.chown_group,
+                             *sorted({str(path.parent) for path in chown_paths})],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
             except Exception:  # noqa: BLE001
                 LOGGER.exception("chown failed for %s", output_dir)
             finally:
@@ -352,6 +403,74 @@ class JobRunner:
                     if current is not None and current[0] == job_id:
                         self.processes.pop(device, None)
                     self.cancelled.discard(job_id)
+
+    def _rip_matched_tracks(
+        self, job_id: int, job: Mapping[str, object], metadata: dict[str, object], staging: Path,
+    ) -> list[Path]:
+        """Rip each title to its own staging folder, then file them all.
+
+        Separate folders tie every file to its title regardless of how MakeMKV
+        names it, and nothing half-finished ever shows up in the library.
+        Returns the show, movie or fallback folders that received files.
+        """
+        device = str(job["device"])
+        tracks = [int(str(track)) for track in metadata["selected_tracks"]  # type: ignore[union-attr]
+                  if str(track).isdigit()]
+        if not tracks:
+            raise RuntimeError("No tracks selected")
+        self.store.mark_job_running(
+            job_id, f"Running makemkvcon for {len(tracks)} tracks")
+        ripped: list[tuple[int, list[Path]]] = []
+        for track in tracks:
+            track_dir = staging / str(track)
+            track_dir.mkdir(parents=True, exist_ok=True)
+            self._run_process(job_id, device, build_command(
+                job, track_dir, str(track)))
+            files = sorted(path for path in track_dir.iterdir()
+                           if path.is_file())
+            if not files:
+                # makemkvcon can exit successfully without saving anything.
+                raise RuntimeError(f"MakeMKV saved no file for title {track}")
+            ripped.append((track, files))
+        if self._is_cancelled(job_id):
+            raise RuntimeError(RESTART_MESSAGE)
+
+        metadata = self._latest_matches(job_id, device, metadata)
+        self.store.set_job_metadata(
+            job_id, json.dumps(metadata, indent=2, sort_keys=True))
+        matches = metadata.get("track_matches")
+        matches = matches if isinstance(matches, dict) else {}
+        fallback = build_output_dir(self.config.output_dir, "video", str(
+            metadata.get("title") or f"UNKNOWN {job_id}"))
+        folders: list[Path] = []
+        with self.filing_lock:
+            for track, files in ripped:
+                match = matches.get(str(track))
+                for source in files:
+                    if match:
+                        relative = library_path(match, track, source.suffix)
+                        target = self.config.output_dir / relative
+                        folder = self.config.output_dir / \
+                            Path(*relative.parts[:2])
+                    else:
+                        target = fallback / source.name
+                        folder = fallback
+                    move_into_place(source, target)
+                    if folder not in folders:
+                        folders.append(folder)
+                (staging / str(track)).rmdir()
+        staging.rmdir()
+        return folders
+
+    def _latest_matches(self, job_id: int, device: str, metadata: dict[str, object]) -> dict[str, object]:
+        """Pick up matches corrected in the web UI while the rip was running."""
+        drive = self.store.get_drive(device)
+        if drive is None or drive["active_job_id"] != job_id:
+            return metadata
+        current = _parse_metadata_json(drive["metadata_json"])
+        if current.get("makemkv_tracks") != metadata.get("makemkv_tracks"):
+            return metadata
+        return {**metadata, **{key: current[key] for key in ("title", "tvdb", "track_matches") if key in current}}
 
     def _run_track_discovery_job(self, job_id: int, job: Mapping[str, object]) -> None:
         device = str(job["device"])
@@ -370,11 +489,30 @@ class JobRunner:
                                            for track in tracks if isinstance(track, dict) and "id" in track]
             self.store.set_drive_metadata(
                 device, json.dumps(metadata, indent=2, sort_keys=True))
+            if self.tvdb is not None:
+                self._identify_scanned_disc(device)
             finished = self.store.finish_job(job_id, "done")
             self.send_webhook("completed", finished)
         except Exception as exc:  # noqa: BLE001
             finished = self.store.finish_job(job_id, "error", error=str(exc))
             self.send_webhook("error", finished)
+
+    def _identify_scanned_disc(self, device: str) -> None:
+        """Best effort: a failed lookup must not block ripping the disc."""
+        try:
+            self.identify_drive(device)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("TVDB lookup failed for %s: %s", device, exc)
+            drive = self.store.get_drive(device)
+            if drive is None:
+                return
+            original = str(drive["metadata_json"])
+            metadata = _parse_metadata_json(original)
+            previous = metadata.get("tvdb")
+            metadata["tvdb"] = {
+                **(previous if isinstance(previous, dict) else {}), "error": str(exc)}
+            self.store.replace_drive_metadata(
+                device, original, json.dumps(metadata, indent=2, sort_keys=True))
 
     def send_webhook(self, event: str, job: Mapping[str, object]) -> None:
         url = self.config.webhook_url

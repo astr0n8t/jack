@@ -150,13 +150,18 @@ class TvdbClient:
         for page in range(MAX_EPISODE_PAGES):
             payload = self._get(path, page=page)
             data = payload.get("data") or {}
-            episodes.extend(data.get("episodes") or [])
+            # The API docs list the translated variant under `series`.
+            episodes.extend(data.get("episodes") or (data.get("series") or {}).get("episodes") or [])
             if not (payload.get("links") or {}).get("next"):
                 break
         return episodes
 
-    def episodes(self, series_id: int, order: str = "default") -> list[dict]:
-        """All episodes of a series, sorted, numbered using `order`."""
+    def episodes(self, series_id: int, order: str = "official") -> list[dict]:
+        """All episodes of a series, sorted, numbered using `order`.
+
+        "official" is aired order. TVDB's "default" is whatever order the
+        series prefers, which is not always how Jellyfin numbers it.
+        """
         path = f"/series/{series_id}/episodes/{order}"
         try:
             names = {item.get("id"): item.get("name")

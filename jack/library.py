@@ -13,6 +13,10 @@ from pathlib import Path
 MOVIES_DIR = "movies"
 SHOWS_DIR = "shows"
 MAX_NAME_BYTES = 150
+# Jellyfin files anything with a name ending like this as an extra.
+EXTRA_SUFFIX = re.compile(
+    r"(?:[-._ ](?:trailer|sample)|-(?:scene|clip|interview|behindthescenes|deleted|deletedscene|"
+    r"featurette|short|other|extra))$", re.I)
 
 
 def safe_name(text: object) -> str:
@@ -55,7 +59,9 @@ def library_path(match: dict, track_id: int, suffix: str = ".mkv") -> Path:
     if match["kind"] == "episode":
         show = safe_name(match.get("name") or "Unknown") or "Unknown"
         title = safe_name(match.get("title") or "")
-        name = f"{show} {episode_code(match)}" + (f" {title}" if title else "")
+        name = f"{show} {episode_code(match)}"
+        if title and not EXTRA_SUFFIX.search(f" {title}"):
+            name += f" {title}"
         return base / (name + suffix)
     disc = f"Disc {int(match['disc'])} " if match.get("disc") else ""
     return base / "extras" / f"{disc}Title {track_id:02d}{suffix}"

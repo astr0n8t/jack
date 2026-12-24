@@ -234,7 +234,7 @@ def _render_tvdb_form(device: str, metadata: dict[str, object], tvdb_enabled: bo
                     <label for='start-{key}'>first episode</label>
                     <input type='text' id='start-{key}' name='start' inputmode='numeric' value='{_esc(tvdb.get('start', ''))}' placeholder='guess'>
                     <label for='order-{key}'>disc order</label>
-                    <select id='order-{key}' name='order'>{_options([('default', 'aired'), ('dvd', 'dvd')], str(tvdb.get('order') or 'default'))}</select>
+                    <select id='order-{key}' name='order'>{_options([('official', 'aired'), ('dvd', 'dvd')], str(tvdb.get('order') or 'official'))}</select>
                   </div>
                   <datalist id='candidates-{key}'>{candidates}</datalist>
                   <p class='dim'>leave id and search empty to guess again; this replaces all matches above</p>
@@ -258,7 +258,7 @@ def _tvdb_override(runner: JobRunner, params: dict[str, list[str]]) -> dict[str,
     kind = params.get("kind", [""])[0]
     if kind not in ("", "series", "movie"):
         raise ValueError("Unknown type")
-    order = params.get("order", ["default"])[0]
+    order = params.get("order", ["official"])[0]
     if order not in ORDERS:
         raise ValueError("Unknown disc order")
     override: dict[str, object] = {

@@ -27,6 +27,8 @@ def _episodes(series: int, order: str) -> list[dict]:
          "name": f"Episode {season}x{number}", "runtime": 45}
         for season in (0, 1, 2) for number in range(1, 9)
     ]
+    if order not in ("official", "dvd", "eng"):
+        raise AssertionError(f"unexpected episode order {order}")
     if order == "dvd":  # The disc has the first two episodes swapped.
         for row in rows:
             if row["number"] in (1, 2):
@@ -215,6 +217,13 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(path("S00E01", show), f"shows/{folder}/Season 00/Example - Show S00E01 Episode 0x1.mkv")
         self.assertEqual(path("movie", movie), "movies/Dune (1984) [tmdbid-841]/Dune (1984) [tmdbid-841].mkv")
         self.assertEqual(path("extra", movie, 4), "movies/Dune (1984) [tmdbid-841]/extras/Title 04.mkv")
+
+    def test_titles_that_jellyfin_would_treat_as_extras_are_left_out(self) -> None:
+        match = {"kind": "episode", "work_kind": "series", "name": "Show", "season": 1, "episodes": [2]}
+        for title, name in (("The Trailer", "Show S01E02.mkv"), ("Sample", "Show S01E02.mkv"),
+                            ("Each-Other", "Show S01E02.mkv"), ("The Other", "Show S01E02 The Other.mkv"),
+                            ("Trailer Park", "Show S01E02 Trailer Park.mkv")):
+            self.assertEqual(library_path(match | {"title": title}, 0).name, name)
 
     def test_safe_name(self) -> None:
         self.assertEqual(safe_name("Mission: Impossible"), "Mission - Impossible")

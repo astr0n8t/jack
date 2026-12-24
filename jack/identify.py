@@ -12,7 +12,7 @@ from .tvdb import TvdbClient, TvdbError
 
 MIN_SIMILARITY = 0.6
 MAX_MOVIE_LOOKUPS = 5
-ORDERS = ("default", "dvd")
+ORDERS = ("official", "dvd")
 ORDINALS = {word: number for number, word in enumerate(
     "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth".split(), 1)}
 
@@ -350,12 +350,13 @@ def _start_position(sequence: list[dict], count: int, disc: int | None, series_i
 def _match_series(client: TvdbClient, work: dict, tracks: list[dict], season: int, disc: int | None,
                   start: int | None, order: str, jobs: list[dict]) -> tuple[dict[str, dict], str]:
     aired = client.episodes(work["id"])
-    ordered = aired if order == "default" else client.episodes(work["id"], order)
+    ordered = aired if order == "official" else client.episodes(work["id"], order)
     sequence = [episode for episode in ordered if episode["season"] == season]
     if not sequence:
-        raise TvdbError(f"TVDB has no season {season} for {work['name']}")
+        listed = "season" if order == "official" else f"{order} order for season"
+        raise TvdbError(f"TVDB has no {listed} {season} for {work['name']}")
     numbers = [episode["number"] for episode in sequence]
-    if order != "default":
+    if order != "official":
         # Jellyfin numbers episodes in aired order, so the disc order only
         # decides which episode comes next and never how it is named.
         by_id = {episode["id"]: episode for episode in aired}
@@ -417,7 +418,7 @@ def identify_disc(client: TvdbClient, metadata: Mapping[str, object], jobs: list
     usable = [track for track in tracks if track["id"] not in redundant]
     forced_kind = str(choice.get("kind") or "")
     kind = forced_kind or ("series" if season is not None or looks_like_series(usable) else "movie")
-    order = str(choice.get("order") or "default")
+    order = str(choice.get("order") or "official")
 
     candidates: list[dict] = list(choice.get("candidates") or [])
     if choice.get("id"):
